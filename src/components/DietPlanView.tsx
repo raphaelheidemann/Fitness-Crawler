@@ -596,18 +596,30 @@ export const DietPlanView: React.FC<Props> = ({
             const slotMeals = dayMeals.filter(
               (m) => normalizeSlotToBucket(m.slot, mealsPerDay) === key
             );
-            const slotCalories = Math.round(
-              slotMeals.reduce((acc, m) => acc + m.calories, 0)
+            const slotTotals = slotMeals.reduce(
+              (acc, m) => ({
+                calories: acc.calories + m.calories,
+                proteinG: acc.proteinG + m.proteinG,
+                carbsG: acc.carbsG + m.carbsG,
+                fatG: acc.fatG + m.fatG,
+              }),
+              { calories: 0, proteinG: 0, carbsG: 0, fatG: 0 }
             );
             const isOnTheSpot = key === 'on_the_spot';
 
             return (
               <div key={key} className="bg-[#131a24] border-2 border-[#263347] rounded-xl p-4 sm:p-5">
                 <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#1e293b]">
-                  <div className="flex items-baseline gap-2.5">
+                  <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 min-w-0">
                     <h2 className="text-sm font-semibold text-white">{slotLabel(label)}</h2>
-                    <span className="text-xs font-mono text-slate-400 tabular-nums">
-                      {slotCalories} kcal
+                    <span className="text-xs font-mono text-slate-300 tabular-nums">
+                      {Math.round(slotTotals.calories)} kcal
+                      <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
+                      <span className="text-sky-300">{Math.round(slotTotals.proteinG)}g P</span>
+                      <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
+                      <span className="text-amber-300">{Math.round(slotTotals.carbsG)}g C</span>
+                      <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
+                      <span className="text-violet-300">{Math.round(slotTotals.fatG)}g F</span>
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
