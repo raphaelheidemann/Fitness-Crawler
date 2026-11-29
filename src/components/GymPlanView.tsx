@@ -2,8 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   ChevronUp,
   Copy,
   Database,
@@ -23,7 +21,6 @@ import {
 } from 'lucide-react';
 import {
   CardioLog,
-  CardioType,
   CrawlerState,
   DAY_FULL,
   DAY_SHORT,
@@ -44,12 +41,9 @@ import {
   weightUnit,
 } from '../lib/sanitize';
 import {
-  applyPlanToWorkoutDay,
-  copyWeekPlans,
   deleteWorkoutPlan,
+  deleteWorkoutDay,
   saveWorkoutPlan,
-  toggleWorkoutCompleted,
-  updateUserWeekAndPhase,
   upsertWorkoutDay,
 } from '../lib/firestoreService';
 import { ExercisePickerModal, formatMuscleLabel } from './ExercisePickerModal';
@@ -60,10 +54,14 @@ import { WorkoutTemplatesModal } from './WorkoutTemplatesModal';
 import { WorkoutTextModal } from './WorkoutTextModal';
 import { GymAvatarTrail } from './GymAvatarTrail';
 import { CardioFields } from './CardioFields';
+import { WorkoutHistory } from './WorkoutHistory';
+import { buildHistory, exerciseKey, HistoryEntry, previousSets } from '../lib/workoutHistory';
 import { useT } from '../lib/i18n';
 import { moveItem } from '../lib/arrayMove';
 
 interface DayDraft {
+  planId?: string;
+  planName?: string;
   focus: string;
   notes: string;
   isRestDay: boolean;
@@ -192,9 +190,9 @@ export const GymPlanView: React.FC<Props> = ({
   onConsumeExternalAction,
 }) => {
   const t = useT();
-  const [subTab, setSubTab] = useState<'schedule' | 'plans'>('schedule');
+  const [subTab, setSubTab] = useState<'train' | 'history' | 'plans'>('train');
   const [selectedWeek, setSelectedWeek] = useState<number>(profile.currentWeek);
-  const [selectedDay, setSelectedDay] = useState<number>((new Date().getDay() + 6) % 7); // today, Mon=0
+  const selectedDay = (new Date().getDay() + 6) % 7; // today, Mon=0 (CSV import target)
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [textModal, setTextModal] = useState<'export' | 'import' | null>(null);
 
@@ -210,9 +208,7 @@ export const GymPlanView: React.FC<Props> = ({
     if (externalAction === 'templates') {
       setTemplatesOpen(true);
     } else if (externalAction === 'picker') {
-      setSubTab('schedule');
-      setIsRestDay(false);
-      setCardio((c) => ({ ...c, activityType: 'none' }));
+      if (!session) startWorkout();
       setPickerState({
         open: true,
         mode: 'add',
@@ -234,21 +230,19 @@ export const GymPlanView: React.FC<Props> = ({
     [workoutPlans]
   );
 
-  const weekWorkouts = useMemo(
-    () => workouts.filter((w) => w.weekNumber === selectedWeek),
-    [workouts, selectedWeek]
-  );
-
-  const existingDayDoc = useMemo(
-    () => weekWorkouts.find((w) => w.dayIndex === selectedDay),
-    [weekWorkouts, selectedDay]
-  );
+  // Finished sessions of the last ~6 months, newest first (several per day allowed).
+  const history = useMemo(() => buildHistory(workouts, profile.startDate), [workouts, profile.startDate]);
+  const weekWorkouts = useMemo(() => {
+    const d = new Date();
+    const monday = new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() + 6) % 7)).getTime();
+    return history.filter((e) => e.start >= monday).map((e) => e.w);
+  }, [history]);
+  const [exportEntry, setExportEntry] = useState<HistoryEntry | null>(null);
 
   const [focus, setFocus] = useState('');
   const [planId, setPlanId] = useState('');
   const [planName, setPlanName] = useState('');
   const [isRestDay, setIsRestDay] = useState(false);
-  const [completed, setCompleted] = useState(false);
   const [notes, setNotes] = useState('');
   const [exercises, setExercises] = useState<ExerciseItem[]>([]);
   const [cardio, setCardio] = useState<CardioLog>(defaultCardio());
@@ -265,7 +259,6 @@ export const GymPlanView: React.FC<Props> = ({
   const [saving, setSaving] = useState(false);
   const [updatingTemplate, setUpdatingTemplate] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
-  const [copying, setCopying] = useState(false);
 
   // Plan editor modal & quick-apply state
   const [planModalState, setPlanModalState] = useState<{
@@ -280,8 +273,6 @@ export const GymPlanView: React.FC<Props> = ({
       dayIndex: number;
     } | null;
   }>({ open: false, editingPlan: null, seedFromDay: null });
-  const [applyDayChoiceByPlan, setApplyDayChoiceByPlan] = useState<Record<string, number>>({});
-  const [applyingPlanId, setApplyingPlanId] = useState<string | null>(null);
 
   // Exercise Database & Image Preview modal state
   const [pickerState, setPickerState] = useState<{
@@ -341,105 +332,121 @@ export const GymPlanView: React.FC<Props> = ({
     setTimerRunning(true);
   };
 
+  // The workout in progress: a start timestamp (survives locking the phone) and an id that becomes
+  // the saved doc id on Finish, so every session is its own record.
+  const sessionKey = `fc_gym_session_${uid}`;
+  const [session, setSession] = useState<{ id: string; startedAt: number } | null>(() => {
+    try {
+      const raw = localStorage.getItem(sessionKey);
+      if (!raw) return null;
+      const v = JSON.parse(raw) as { id?: string; startedAt: number };
+      return { id: v.id ?? `s${v.startedAt}`, startedAt: v.startedAt };
+    } catch {
+      return null;
+    }
+  });
+  const updateSession = (next: typeof session) => {
+    setSession(next);
+    try {
+      if (next) localStorage.setItem(sessionKey, JSON.stringify(next));
+      else localStorage.removeItem(sessionKey);
+    } catch {
+      // timer still works for this visit
+    }
+  };
+
   // Unsaved edits live in localStorage so a locked phone, app switch or reload keeps the workout.
-  const dayKey = `${uid}_${selectedWeek}_${selectedDay}`;
+  const dayKey = `${uid}_${session?.id ?? 'idle'}`;
   const draftKey = `fc_gym_draft_${dayKey}`;
   const [hydratedKey, setHydratedKey] = useState('');
   const baselineRef = useRef('');
-  const draftBaseRef = useRef(0);
+  const seedRef = useRef<{ id: string; state: DayDraft } | null>(null);
 
   useEffect(() => {
-    const restDefault = selectedDay === 2 || selectedDay === 6;
-    const docState: DayDraft = existingDayDoc
-      ? {
-          focus: existingDayDoc.focus,
-          notes: existingDayDoc.notes,
-          isRestDay: existingDayDoc.isRestDay,
-          exercises: existingDayDoc.exercises.map((ex) => ({ ...ex })),
-          cardio: sanitizeCardio(existingDayDoc.cardio),
-        }
-      : {
-          focus: restDefault ? 'Active Recovery' : 'Training Session',
-          notes: '',
-          isRestDay: restDefault,
-          exercises: [],
-          cardio: defaultCardio(),
-        };
-    const base =
-      (existingDayDoc?.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-    baselineRef.current = JSON.stringify(docState);
-    draftBaseRef.current = base;
-
-    let shown = docState;
-    try {
-      const raw = localStorage.getItem(draftKey);
-      if (raw) {
-        const d = JSON.parse(raw) as { base: number; state: DayDraft };
-        // a draft only counts while the saved day is unchanged since it was started
-        if (d.base === base) shown = d.state;
-        else localStorage.removeItem(draftKey);
+    const empty: DayDraft = { focus: '', notes: '', isRestDay: false, exercises: [], cardio: defaultCardio() };
+    baselineRef.current = JSON.stringify({ ...empty, planId: '', planName: '' });
+    let shown = empty;
+    if (seedRef.current && seedRef.current.id === session?.id) {
+      shown = seedRef.current.state;
+    } else {
+      try {
+        const raw = localStorage.getItem(draftKey);
+        if (raw) shown = (JSON.parse(raw) as { state: DayDraft }).state;
+      } catch {
+        // storage blocked: start empty
       }
-    } catch {
-      // storage blocked: fall back to the saved day
     }
-
+    seedRef.current = null;
     setFocus(shown.focus);
     setNotes(shown.notes);
-    setIsRestDay(shown.isRestDay);
+    setIsRestDay(false);
     setExercises(shown.exercises);
     setCardio(shown.cardio);
-    setPlanId(existingDayDoc?.planId ?? '');
-    setPlanName(existingDayDoc?.planName ?? '');
-    setCompleted(existingDayDoc?.completed ?? false);
+    setPlanId(shown.planId ?? '');
+    setPlanName(shown.planName ?? '');
     setSaveFeedback(null);
     setPreviewExerciseIdx(null);
     setHydratedKey(dayKey);
-  }, [existingDayDoc, selectedDay, selectedWeek]);
+  }, [session?.id]);
 
   useEffect(() => {
-    if (hydratedKey !== dayKey) return; // state still belongs to another day
-    const snap = JSON.stringify({ focus, notes, isRestDay, exercises, cardio });
+    if (hydratedKey !== dayKey || !session) return; // state still belongs to another workout
+    const state = { focus, notes, isRestDay, exercises, cardio, planId, planName };
+    const snap = JSON.stringify(state);
     try {
-      if (snap === baselineRef.current) {
-        localStorage.removeItem(draftKey);
-      } else {
-        localStorage.setItem(
-          draftKey,
-          JSON.stringify({
-            base: draftBaseRef.current,
-            state: { focus, notes, isRestDay, exercises, cardio },
-          })
-        );
-      }
+      if (snap === baselineRef.current) localStorage.removeItem(draftKey);
+      else localStorage.setItem(draftKey, JSON.stringify({ base: 0, state }));
     } catch {
       // storage full or blocked: nothing to do
     }
-  }, [hydratedKey, dayKey, draftKey, focus, notes, isRestDay, exercises, cardio]);
+  }, [hydratedKey, dayKey, draftKey, focus, notes, isRestDay, exercises, cardio, planId, planName]);
 
-  // Workout timer: survives locking the phone because it is a start timestamp, not a counter.
-  const sessionKey = `fc_gym_session_${uid}`;
-  const [session, setSession] = useState<{ week: number; day: number; startedAt: number } | null>(
-    () => {
-      try {
-        const raw = localStorage.getItem(sessionKey);
-        return raw ? JSON.parse(raw) : null;
-      } catch {
-        return null;
-      }
+  const clearDraft = (id: string) => {
+    try {
+      localStorage.removeItem(`fc_gym_draft_${uid}_${id}`);
+    } catch {
+      // nothing stored
     }
-  );
+  };
 
-  // Date/time printed in the text export: session start when known, else last save.
-  const exportDate = useMemo(() => {
-    if (session && session.week === selectedWeek && session.day === selectedDay) {
-      return { date: new Date(session.startedAt), withTime: true };
-    }
-    const saved = (existingDayDoc?.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.();
-    if (saved && existingDayDoc?.durationSec) {
-      return { date: new Date(saved - existingDayDoc.durationSec * 1000), withTime: true };
-    }
-    return { date: saved ? new Date(saved) : new Date(), withTime: false };
-  }, [session, selectedWeek, selectedDay, existingDayDoc]);
+  /** Start a new workout now, empty or from a plan; it is saved under today's date on Finish. */
+  const startWorkout = (seed: Partial<DayDraft> = {}) => {
+    if (session && !window.confirm(t('A workout is already in progress. Discard it and start a new one?'))) return;
+    if (session) clearDraft(session.id);
+    const startedAt = Date.now();
+    const id = `s${startedAt}`;
+    seedRef.current = {
+      id,
+      state: {
+        focus: seed.focus ?? '',
+        notes: seed.notes ?? '',
+        isRestDay: false,
+        planId: seed.planId ?? '',
+        planName: seed.planName ?? '',
+        cardio: seed.cardio ? { ...seed.cardio, completed: false } : defaultCardio(),
+        exercises: (seed.exercises ?? []).map((ex, i) => ({
+          ...ex,
+          id: `ex_${startedAt}_${i}`,
+          completed: false,
+          setLog: getSetRows(ex).map((r) => ({ ...r, rpe: 0, done: false })),
+        })),
+      },
+    };
+    updateSession({ id, startedAt });
+    setSubTab('train');
+  };
+
+  const discardWorkout = () => {
+    if (!session) return;
+    if (!window.confirm(t('Discard this workout? Nothing will be saved.'))) return;
+    clearDraft(session.id);
+    updateSession(null);
+  };
+
+  // Date/time printed in the text export.
+  const exportDate = exportEntry
+    ? { date: new Date(exportEntry.start), withTime: /^s\d+$/.test(exportEntry.w.id) }
+    : { date: new Date(session?.startedAt ?? Date.now()), withTime: Boolean(session) };
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -453,32 +460,11 @@ export const GymPlanView: React.FC<Props> = ({
     };
   }, [session]);
 
-  const updateSession = (next: typeof session) => {
-    setSession(next);
-    try {
-      if (next) localStorage.setItem(sessionKey, JSON.stringify(next));
-      else localStorage.removeItem(sessionKey);
-    } catch {
-      // timer still works for this visit
-    }
-  };
-
-  // Most recent earlier session's finished sets, keyed by exercise name
-  const previousByName = useMemo(() => {
-    const map = new Map<string, SetLog[]>();
-    const key = (w: WorkoutDay) => w.weekNumber * 7 + w.dayIndex;
-    const current = selectedWeek * 7 + selectedDay;
-    workouts
-      .filter((w) => key(w) < current)
-      .sort((a, b) => key(a) - key(b))
-      .forEach((w) =>
-        w.exercises.forEach((ex) => {
-          const done = getSetRows(ex).filter((r) => r.done);
-          if (ex.name && done.length > 0) map.set(ex.name.trim().toLowerCase(), done);
-        })
-      );
-    return map;
-  }, [workouts, selectedWeek, selectedDay]);
+  // Most recent earlier session's sets, keyed by exercise name
+  const previousByName = useMemo(
+    () => previousSets(history, session?.startedAt ?? Date.now()),
+    [history, session?.startedAt]
+  );
 
   const { doneSets, totalSets } = useMemo(() => {
     let done = 0;
@@ -638,62 +624,6 @@ export const GymPlanView: React.FC<Props> = ({
     [planId, workoutPlans]
   );
 
-  const handleApplyPlan = async (plan: WorkoutPlan, targetDayIdx: number, switchTab = false) => {
-    setApplyingPlanId(plan.id);
-    setSaveFeedback(null);
-    try {
-      const targetExists = weekWorkouts.some((w) => w.dayIndex === targetDayIdx);
-      await applyPlanToWorkoutDay(uid, plan, selectedWeek, targetDayIdx, targetExists);
-      setSelectedDay(targetDayIdx);
-      if (switchTab) {
-        setSubTab('schedule');
-      }
-      setSaveFeedback(
-        t('Loaded "{name}" onto {day} (Week {week})', {
-          name: plan.name,
-          day: t(DAY_FULL[targetDayIdx]),
-          week: selectedWeek,
-        })
-      );
-    } finally {
-      setApplyingPlanId(null);
-    }
-  };
-
-  const handleSelectPlanFromDayDropdown = async (chosenValue: string) => {
-    if (!chosenValue) return;
-    if (chosenValue === '__rest__') {
-      setFocus('Rest / Recovery');
-      setPlanId('');
-      setPlanName('');
-      setIsRestDay(true);
-      setExercises([]);
-      await upsertWorkoutDay(
-        uid,
-        {
-          id: existingDayDoc?.id ?? `w${selectedWeek}_d${selectedDay}`,
-          weekNumber: selectedWeek,
-          dayIndex: selectedDay,
-          focus: 'Rest / Recovery',
-          planId: '',
-          planName: '',
-          isRestDay: true,
-          completed: false,
-          exercises: [],
-          cardio: sanitizeCardio(cardio),
-          notes,
-        },
-        Boolean(existingDayDoc)
-      );
-      setSaveFeedback(t('Set {day} as Rest / Recovery', { day: t(DAY_FULL[selectedDay]) }));
-      return;
-    }
-
-    const chosen = workoutPlans.find((p) => p.id === chosenValue);
-    if (!chosen) return;
-    await handleApplyPlan(chosen, selectedDay, false);
-  };
-
   const handleUpdateLinkedPlan = async () => {
     if (!linkedPlan) return;
     setUpdatingTemplate(true);
@@ -740,74 +670,47 @@ export const GymPlanView: React.FC<Props> = ({
     setSaveFeedback(t('Duplicated plan "{name}"', { name: plan.name }));
   };
 
-  const persistDay = (over: { completed?: boolean; durationSec?: number } = {}) =>
-    upsertWorkoutDay(
-      uid,
-      {
-        id: existingDayDoc?.id ?? `w${selectedWeek}_d${selectedDay}`,
-        weekNumber: selectedWeek,
-        dayIndex: selectedDay,
-        focus: focus || 'Training Session',
-        planId,
-        planName,
-        isRestDay,
-        completed,
-        exercises: isRestDay ? [] : exercises,
-        cardio: sanitizeCardio(cardio),
-        notes,
-        ...over,
-      },
-      Boolean(existingDayDoc)
-    );
-
-  const handleSaveDay = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    setSaveFeedback(null);
-    try {
-      await persistDay();
-      setSaveFeedback(t('Day plan saved'));
-    } finally {
-      setSaving(false);
-    }
-  };
-
+  /** Saves the session as its own record dated today (several per day are fine), then clears it. */
   const handleFinishWorkout = async () => {
     if (!session) return;
+    const named = exercises.filter((ex) => ex.name.trim());
+    const isCardio = mode !== 'gym';
+    if (isCardio ? cardio.distance <= 0 && cardio.durationMinutes <= 0 : named.length === 0) {
+      setSaveFeedback(t('Add at least one exercise (or the distance/time) before finishing.'));
+      return;
+    }
     setSaving(true);
     setSaveFeedback(null);
     try {
-      const durationSec = Math.max(1, Math.round((Date.now() - session.startedAt) / 1000));
-      await persistDay({ completed: true, durationSec });
-      setCompleted(true);
+      const durationSec = Math.min(86400, Math.max(1, Math.round((Date.now() - session.startedAt) / 1000)));
+      const started = new Date(session.startedAt);
+      await upsertWorkoutDay(
+        uid,
+        {
+          id: session.id,
+          weekNumber: Math.min(52, Math.max(1, profile.currentWeek)),
+          dayIndex: (started.getDay() + 6) % 7,
+          focus: focus.trim() || (isCardio ? (mode === 'run' ? 'Run' : 'Walk') : 'Workout'),
+          planId,
+          planName,
+          isRestDay: false,
+          completed: true,
+          exercises: isCardio ? [] : named,
+          cardio: sanitizeCardio({ ...cardio, completed: cardio.activityType !== 'none' }),
+          notes,
+          durationSec,
+        },
+        false
+      );
+      clearDraft(session.id);
       updateSession(null);
+      setSubTab('history');
       setSaveFeedback(t('Workout finished in {time}', { time: fmtElapsed(durationSec) }));
+    } catch {
+      setSaveFeedback(t('Could not save. Check your connection and try again.'));
     } finally {
       setSaving(false);
     }
-  };
-
-  const handleCopyToNextWeek = async () => {
-    if (selectedWeek >= 52) return;
-    setCopying(true);
-    setSaveFeedback(null);
-    try {
-      const targetWeek = selectedWeek + 1;
-      const sourceMeals = mealLogs.filter((m) => m.weekNumber === selectedWeek);
-      const existingTargetIds = workouts
-        .filter((w) => w.weekNumber === targetWeek)
-        .map((w) => w.id);
-      await copyWeekPlans(uid, weekWorkouts, sourceMeals, targetWeek, existingTargetIds);
-      setSelectedWeek(targetWeek);
-      setSaveFeedback(t('Copied split & meals to Week {week}', { week: targetWeek }));
-    } finally {
-      setCopying(false);
-    }
-  };
-
-  const handleMakeCurrentWeek = async () => {
-    await updateUserWeekAndPhase(uid, selectedWeek, profile.phaseName);
-    setSaveFeedback(t('Active program set to Week {week}', { week: selectedWeek }));
   };
 
   const previewExercise =
@@ -827,7 +730,7 @@ export const GymPlanView: React.FC<Props> = ({
       <div className="bg-[#131a24] border-2 border-[#263347] rounded-xl p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-            <span>{t('Weekly Split & Exercise Log')}</span>
+            <span>{t('This week')}</span>
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">{t('{n} training sessions done', { n: completedCount })}</span>
             <span aria-hidden="true">·</span>
@@ -843,68 +746,10 @@ export const GymPlanView: React.FC<Props> = ({
               </>
             )}
           </div>
-          <h1 className="text-xl font-bold text-white mt-1">
-            {t('Week {week} Gym Plan', { week: selectedWeek })}
-            {selectedWeek === profile.currentWeek ? ` (${t('Active Week')})` : ''}
-          </h1>
+          <h1 className="text-xl font-bold text-white mt-1">{t('Train')}</h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="inline-flex items-center border border-[#2d3c54] rounded-lg bg-[#0e141d] p-1">
-            <button
-              type="button"
-              onClick={() => setSelectedWeek((w) => Math.max(1, w - 1))}
-              disabled={selectedWeek <= 1}
-              aria-label={t('Previous week')}
-              className="p-1.5 text-slate-400 hover:text-white hover:bg-[#1a2434] rounded-md disabled:opacity-40"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <select
-              aria-label={t('Select week')}
-              value={selectedWeek}
-              onChange={(e) => setSelectedWeek(Number(e.target.value))}
-              className="bg-transparent px-2 text-xs font-mono font-medium text-slate-100 focus:outline-none tabular-nums"
-            >
-              {Array.from({ length: 52 }, (_, i) => i + 1).map((wk) => (
-                <option key={wk} value={wk} className="bg-[#0e141d] text-slate-100">
-                  {t('Week {n}', { n: wk })}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={() => setSelectedWeek((w) => Math.min(52, w + 1))}
-              disabled={selectedWeek >= 52}
-              aria-label={t('Next week')}
-              className="p-1.5 text-slate-400 hover:text-white hover:bg-[#1a2434] rounded-md disabled:opacity-40"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-          </div>
-
-          {selectedWeek !== profile.currentWeek && (
-            <button
-              type="button"
-              onClick={() => void handleMakeCurrentWeek()}
-              className="px-3 py-2 text-xs font-medium text-emerald-300 bg-emerald-500/15 border border-emerald-500/40 hover:bg-emerald-500/25 rounded-lg transition-colors whitespace-nowrap"
-            >
-              {t('Set as Current Week')}
-            </button>
-          )}
-
-          {weekWorkouts.length > 0 && selectedWeek < 52 && (
-            <button
-              type="button"
-              onClick={() => void handleCopyToNextWeek()}
-              disabled={copying}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 bg-[#1a2332] border border-[#2d3c54] hover:bg-[#233044] rounded-lg transition-colors whitespace-nowrap"
-            >
-              <Copy className="w-3.5 h-3.5" />
-              {copying ? t('Copying...') : t('Copy to Week {week}', { week: selectedWeek + 1 })}
-            </button>
-          )}
-
           <button
             type="button"
             onClick={() => onOpenCsvImport(selectedWeek, selectedDay)}
@@ -921,15 +766,27 @@ export const GymPlanView: React.FC<Props> = ({
         <div className="inline-flex items-center p-1 bg-[#131a24] border border-[#263347] rounded-xl self-start">
           <button
             type="button"
-            onClick={() => setSubTab('schedule')}
+            onClick={() => setSubTab('train')}
             className={`min-h-[40px] inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
-              subTab === 'schedule'
+              subTab === 'train'
                 ? 'bg-amber-400 text-slate-950'
                 : 'text-slate-300 hover:text-white'
             }`}
           >
             <Dumbbell className="w-3.5 h-3.5" />
-            {t('Weekly Schedule (Mon–Sun)')}
+            {t('Train')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('history')}
+            className={`min-h-[40px] inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-lg transition-colors tabular-nums ${
+              subTab === 'history'
+                ? 'bg-amber-400 text-slate-950'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Timer className="w-3.5 h-3.5" />
+            {t('History ({n})', { n: history.length })}
           </button>
           <button
             type="button"
@@ -1022,8 +879,6 @@ export const GymPlanView: React.FC<Props> = ({
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {sortedPlans.map((plan) => {
-                const chosenApplyDay =
-                  applyDayChoiceByPlan[plan.id] ?? plan.defaultDays[0] ?? selectedDay;
                 return (
                   <div
                     key={plan.id}
@@ -1116,32 +971,23 @@ export const GymPlanView: React.FC<Props> = ({
                       )}
                     </div>
 
-                    <div className="pt-3 border-t border-[#1e293b] flex items-center gap-2">
-                      <select
-                        aria-label={t('Select day to assign {name}', { name: plan.name })}
-                        value={chosenApplyDay}
-                        onChange={(e) =>
-                          setApplyDayChoiceByPlan((prev) => ({
-                            ...prev,
-                            [plan.id]: Number(e.target.value),
-                          }))
-                        }
-                        className="min-h-[38px] px-2.5 py-1.5 text-xs font-medium text-slate-100 bg-[#0e141d] border border-[#2d3c54] rounded-lg focus:outline-none focus:border-emerald-400"
-                      >
-                        {DAY_FULL.map((dName, dIdx) => (
-                          <option key={dName} value={dIdx}>
-                            {t(dName)} (W{selectedWeek})
-                          </option>
-                        ))}
-                      </select>
+                    <div className="pt-3 border-t border-[#1e293b]">
                       <button
                         type="button"
-                        disabled={applyingPlanId === plan.id}
-                        onClick={() => void handleApplyPlan(plan, chosenApplyDay, true)}
-                        className="flex-1 min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-lg transition-colors"
+                        onClick={() =>
+                          startWorkout({
+                            focus: plan.name,
+                            planId: plan.id,
+                            planName: plan.name,
+                            exercises: plan.isRestDay ? [] : plan.exercises,
+                            cardio: plan.cardio,
+                            notes: plan.notes,
+                          })
+                        }
+                        className="w-full min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors"
                       >
                         <Play className="w-3.5 h-3.5" />
-                        {applyingPlanId === plan.id ? t('Assigning...') : t('Start on This Day')}
+                        {t('Start this workout now')}
                       </button>
                     </div>
                   </div>
@@ -1150,71 +996,110 @@ export const GymPlanView: React.FC<Props> = ({
             </div>
           )}
         </div>
-      ) : (
-        <>
-          {/* 7-Day Selector Grid */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
-            {DAY_SHORT.map((shortName, idx) => {
-              const dayDoc = weekWorkouts.find((w) => w.dayIndex === idx);
-              const isSelected = selectedDay === idx;
-              return (
-                <button
-                  key={shortName}
-                  type="button"
-                  onClick={() => setSelectedDay(idx)}
-                  className={`text-left p-3.5 rounded-xl border-2 transition-colors ${
-                    isSelected
-                      ? 'bg-[#1b2535] text-white border-amber-400'
-                      : 'bg-[#131a24] text-slate-200 border-[#263347] hover:border-[#394c69]'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`text-xs font-semibold ${
-                        isSelected ? 'text-amber-400' : 'text-slate-400'
-                      }`}
-                    >
-                      {t(shortName)}
-                    </span>
-                    {dayDoc?.completed && (
-                      <Check
-                        className={`w-3.5 h-3.5 ${
-                          isSelected ? 'text-emerald-400' : 'text-emerald-400'
-                        }`}
-                      />
-                    )}
-                  </div>
-                  <p className="text-xs font-medium mt-1.5 truncate text-white">
-                    {dayDoc ? t(dayDoc.focus) : t('Unscheduled')}
-                  </p>
-                  <p
-                    className={`text-[11px] mt-1 tabular-nums ${
-                      isSelected ? 'text-slate-300' : 'text-slate-400'
-                    }`}
-                  >
-                    {dayDoc ? (
-                      <>
-                        {dayDoc.isRestDay
-                          ? t('Rest')
-                          : dayDoc.exercises.length === 0 && dayDoc.cardio && dayDoc.cardio.activityType !== 'none'
-                            ? ''
-                            : `${dayDoc.exercises.length} ${t('ex')}`}
-                        {dayDoc.cardio && dayDoc.cardio.activityType !== 'none'
-                          ? `${dayDoc.exercises.length ? ' · ' : ''}${dayDoc.cardio.activityType === 'walk' ? t('Walk') : t('Run')} ${dayDoc.cardio.distance}${dUnit}`
-                          : ''}
-                      </>
-                    ) : (
-                      t('Pick a plan')
-                    )}
-                  </p>
-                </button>
-              );
-            })}
+      ) : subTab === 'history' ? (
+        <div className="space-y-4">
+          {saveFeedback && (
+            <div className="text-xs font-medium text-emerald-200 bg-emerald-950/50 border border-emerald-500/40 rounded-lg px-3.5 py-2">
+              {saveFeedback}
+            </div>
+          )}
+          <WorkoutHistory
+            history={history}
+            weightUnit={wUnit}
+            distanceUnit={dUnit}
+            onExport={(e) => {
+              setExportEntry(e);
+              setTextModal('export');
+            }}
+            onDelete={(w) => void deleteWorkoutDay(uid, w.id)}
+          />
+        </div>
+      ) : !session ? (
+        /* No workout running: start one now (saved under today's date when finished) */
+        <div className="bg-[#131a24] border-2 border-[#263347] rounded-xl p-4 sm:p-6 space-y-5">
+          <div>
+            <h2 className="text-base font-semibold text-white">{t('Start a workout')}</h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              {t('Pick a plan or start empty. When you tap Finish, it is saved in History with today\'s date. You can do as many workouts a day as you want.')}
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <button
+              type="button"
+              onClick={() => startWorkout()}
+              className="min-h-[52px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-xl"
+            >
+              <Play className="w-4 h-4" />
+              {t('Empty workout')}
+            </button>
+            <button
+              type="button"
+              onClick={() => startWorkout({ focus: t('Run'), cardio: { ...defaultCardio(), activityType: 'run' } })}
+              className="min-h-[52px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-slate-200 bg-[#1a2332] border border-[#2d3c54] hover:bg-[#233044] rounded-xl"
+            >
+              <Footprints className="w-4 h-4 text-emerald-400" />
+              {t('Run')}
+            </button>
+            <button
+              type="button"
+              onClick={() => startWorkout({ focus: t('Walk'), cardio: { ...defaultCardio(), activityType: 'walk' } })}
+              className="min-h-[52px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-slate-200 bg-[#1a2332] border border-[#2d3c54] hover:bg-[#233044] rounded-xl"
+            >
+              <Footprints className="w-4 h-4 text-sky-400" />
+              {t('Walk')}
+            </button>
           </div>
 
-          {/* Active Day Editor */}
+          <div className="space-y-2">
+            <h3 className="text-xs font-semibold text-slate-300">{t('My plans')}</h3>
+            {sortedPlans.filter((p) => !p.isRestDay).length === 0 ? (
+              <p className="text-xs text-slate-400">
+                {t('No plans yet. Tap Ready-made Workouts above or create one in Training Plans.')}
+              </p>
+            ) : (
+              <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {sortedPlans
+                  .filter((p) => !p.isRestDay)
+                  .map((plan) => (
+                    <li key={plan.id}>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          startWorkout({
+                            focus: plan.name,
+                            planId: plan.id,
+                            planName: plan.name,
+                            exercises: plan.exercises,
+                            cardio: plan.cardio,
+                            notes: plan.notes,
+                          })
+                        }
+                        className="w-full min-h-[52px] px-4 py-2.5 flex items-center justify-between gap-3 text-left bg-[#0e141d] border border-[#2d3c54] hover:border-amber-400 rounded-xl"
+                      >
+                        <span className="min-w-0">
+                          <span className="block text-sm font-semibold text-white truncate">{plan.name}</span>
+                          <span className="block text-[11px] text-slate-400">
+                            {t('{n} exercises', { n: plan.exercises.length })}
+                          </span>
+                        </span>
+                        <Play className="w-4 h-4 text-amber-400 shrink-0" />
+                      </button>
+                    </li>
+                  ))}
+              </ul>
+            )}
+          </div>
+          {history[0] && (
+            <p className="text-[11px] text-slate-500">
+              {t('Last workout: {name}', { name: history[0].w.focus })}
+            </p>
+          )}
+        </div>
+      ) : (
+        <>
+          {/* Workout in progress */}
           <form
-            onSubmit={handleSaveDay}
+            onSubmit={(e) => e.preventDefault()}
             className="bg-[#131a24] border-2 border-[#263347] rounded-xl p-4 sm:p-6 space-y-6"
           >
             <div className="sticky top-2 z-20 space-y-2">
@@ -1225,7 +1110,7 @@ export const GymPlanView: React.FC<Props> = ({
                 >
                   <span className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-200">
                     <Timer className="w-4 h-4" />
-                    {t('Workout in progress · {day}', { day: t(DAY_FULL[session.day]) })}
+                    {t('Workout in progress')}
                   </span>
                   <span className="font-mono text-lg font-bold tabular-nums text-white">
                     {fmtElapsed((now - session.startedAt) / 1000)}
@@ -1247,26 +1132,8 @@ export const GymPlanView: React.FC<Props> = ({
               <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200 whitespace-nowrap">
                   <Layers className="w-3.5 h-3.5 text-amber-400" />
-                  {t('Plan for {day}:', { day: t(DAY_FULL[selectedDay]) })}
+                  {planName ? t('From plan') : t('Free workout')}
                 </span>
-                <select
-                  aria-label={t('Select training plan for {day}', { day: t(DAY_FULL[selectedDay]) })}
-                  value={planId || ''}
-                  onChange={(e) => void handleSelectPlanFromDayDropdown(e.target.value)}
-                  className="min-h-[38px] px-3 py-1.5 text-xs font-medium text-slate-100 bg-[#131a24] border border-[#2d3c54] rounded-lg focus:outline-none focus:border-emerald-400 max-w-full sm:max-w-xs"
-                >
-                  <option value="">
-                    {sortedPlans.length > 0
-                      ? t('Choose a saved Training Plan...')
-                      : t('No saved plans yet — create or import CSV')}
-                  </option>
-                  {sortedPlans.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.isRestDay ? t('Rest') : `${p.exercises.length} ${t('ex')}`})
-                    </option>
-                  ))}
-                  <option value="__rest__">{t('Rest / Recovery Day')}</option>
-                </select>
                 {planName && (
                   <span className="text-xs text-slate-400 truncate">
                     {t('Linked')} · {planName}
@@ -1313,10 +1180,9 @@ export const GymPlanView: React.FC<Props> = ({
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-5 border-b border-[#1e293b]">
               <div>
                 <p className="text-xs font-medium text-slate-400">
-                  {t('Week {n}', { n: selectedWeek })} · {t(DAY_FULL[selectedDay])}
-                  {existingDayDoc?.durationSec
-                    ? ` · ${t('Duration: {time}', { time: fmtElapsed(existingDayDoc.durationSec) })}`
-                    : ''}
+                  {t('Started at {time}', {
+                    time: new Date(session.startedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                  })}
                 </p>
                 {!isRestDay && (
                   <div
@@ -1354,88 +1220,40 @@ export const GymPlanView: React.FC<Props> = ({
                     placeholder={t('Session focus (e.g., Upper Body Push)')}
                     className="px-3 py-1.5 text-base font-semibold text-white bg-[#0e141d] border border-[#2d3c54] rounded-lg focus:outline-none focus:border-emerald-400 min-w-[240px]"
                   />
-                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-300 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={isRestDay}
-                      onChange={(e) => setIsRestDay(e.target.checked)}
-                      className="rounded border-[#394c69] bg-[#0e141d] text-emerald-400 focus:ring-emerald-400"
-                    />
-                    {t('Rest / Recovery Day')}
-                  </label>
                 </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
-                {!isRestDay && mode === 'gym' &&
-                  (!session ? (
-                    <button
-                      type="button"
-                      onClick={() => updateSession({ week: selectedWeek, day: selectedDay, startedAt: Date.now() })}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors whitespace-nowrap"
-                    >
-                      <Play className="w-3.5 h-3.5" />
-                      {t('Start Workout')}
-                    </button>
-                  ) : session.week === selectedWeek && session.day === selectedDay ? (
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => void handleFinishWorkout()}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-500 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      {t('Finish Workout')}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedWeek(session.week);
-                        setSelectedDay(session.day);
-                      }}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors whitespace-nowrap"
-                    >
-                      {t('Go to workout')}
-                    </button>
-                  ))}
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleFinishWorkout()}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-950 bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  {saving ? t('Saving...') : t('Finish Workout')}
+                </button>
+                <button
+                  type="button"
+                  onClick={discardWorkout}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-rose-300 bg-[#1a2332] border border-[#2d3c54] hover:bg-rose-950/40 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {t('Discard')}
+                </button>
                 {!isRestDay && exercises.some((ex) => ex.name.trim()) && (
                   <button
                     type="button"
-                    onClick={() => setTextModal('export')}
+                    onClick={() => {
+                      setExportEntry(null);
+                      setTextModal('export');
+                    }}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-200 bg-[#1a2332] border border-[#2d3c54] hover:bg-[#233044] rounded-lg transition-colors whitespace-nowrap"
                   >
                     <Copy className="w-3.5 h-3.5" />
                     {t('Export as text')}
                   </button>
                 )}
-                {existingDayDoc && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = !completed;
-                      setCompleted(next);
-                      void toggleWorkoutCompleted(uid, existingDayDoc.id, next);
-                    }}
-                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                      completed
-                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50'
-                        : 'bg-[#1a2332] text-slate-200 border-[#2d3c54] hover:bg-[#233044]'
-                    }`}
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    {completed ? t('Session Completed (+50 XP)') : t('Mark Complete (+50 XP)')}
-                  </button>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-950 bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  {saving ? t('Saving...') : t('Save Day Log')}
-                </button>
               </div>
             </div>
 
@@ -1499,7 +1317,7 @@ export const GymPlanView: React.FC<Props> = ({
             {exercises.length === 0 ? (
               <div className="py-10 px-4 text-center border border-dashed border-[#2d3c54] rounded-lg">
                 <p className="text-sm text-slate-300">
-                  {t('No exercises added for {day}.', { day: t(DAY_FULL[selectedDay]) })}
+                  {t('No exercises yet. Add from the database or a custom row.')}
                 </p>
                 <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
                   <button
@@ -1533,7 +1351,7 @@ export const GymPlanView: React.FC<Props> = ({
                   {exercises.map((ex, idx) => {
                     const restSec = ex.restSeconds ?? 90;
                     const rows = getSetRows(ex);
-                    const prevRows = previousByName.get(ex.name.trim().toLowerCase());
+                    const prevRows = previousByName.get(exerciseKey(ex.name));
                     const cell =
                       'w-full min-h-[44px] px-1 text-center text-base font-mono tabular-nums text-white bg-[#131a24] border border-[#2d3c54] rounded-lg focus:outline-none focus:border-emerald-400';
                     return (
@@ -1812,20 +1630,23 @@ export const GymPlanView: React.FC<Props> = ({
 
       <WorkoutTextModal
         mode={textModal}
-        onClose={() => setTextModal(null)}
+        onClose={() => {
+          setTextModal(null);
+          setExportEntry(null);
+        }}
         uid={uid}
-        workoutName={focus}
-        exercises={exercises}
+        workoutName={exportEntry ? exportEntry.w.focus : focus}
+        exercises={exportEntry ? exportEntry.w.exercises : exercises}
         unit={wUnit}
-        durationSec={existingDayDoc?.durationSec}
+        durationSec={exportEntry ? exportEntry.w.durationSec : session ? Math.round((now - session.startedAt) / 1000) : undefined}
         performedAt={exportDate.date}
         withTime={exportDate.withTime}
         onImported={(count) => {
           setSaveFeedback(
             t(
               count === 1
-                ? 'Imported {n} workout. Open a day and pick it from the list.'
-                : 'Imported {n} workouts. Open a day and pick one from the list.',
+                ? 'Imported {n} workout. Start it from Train or Training Plans.'
+                : 'Imported {n} workouts. Start one from Train or Training Plans.',
               { n: count }
             )
           );
