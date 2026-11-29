@@ -170,6 +170,16 @@ export async function upsertWorkoutDay(
   }
 }
 
+export async function deleteWorkoutDay(uid: string, workoutId: string): Promise<void> {
+  const safeId = sanitizeId(workoutId);
+  const path = `users/${uid}/workouts/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'workouts', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function toggleWorkoutCompleted(
   uid: string,
   workoutId: string,
